@@ -44,7 +44,7 @@ SAMPLE_COLUMNS = (
     "Observacion",
 )
 FUTURE_DATE_CUTOFF = date.today()
-MINEROS_ALUVIAL_CANONICAL = "MINEROS ALUVIAL S.A.S."
+MINEROS_ALUVIAL_CANONICAL = "EMPRESA DE MINAS DE PRUEBA"
 
 
 def client_identity(value: Any) -> str:
@@ -57,17 +57,17 @@ def client_identity(value: Any) -> str:
 
 def apply_client_scope(rows: list[dict[str, Any]], scope: str) -> list[dict[str, Any]]:
     """Keep the requested client set and collapse known Mineros Aluvial aliases."""
-    if scope == "all":
-        return rows
     accepted = {"MINEROSALUVIALSAS", "MINEROSALUVIALSASBIC"}
     selected = []
     for row in rows:
         if client_identity(row.get("CLIENTE")) not in accepted:
+            if scope == "all":
+                selected.append(row)
             continue
         row = dict(row)
         row["CLIENTE"] = MINEROS_ALUVIAL_CANONICAL
         selected.append(row)
-    if not selected:
+    if not selected and scope != "all":
         raise ValueError("No se encontraron registros de Mineros Aluvial S.A.S. o Mineros Aluvial S.A.S. BIC en el Excel.")
     return selected
 
@@ -347,7 +347,7 @@ def make_artifacts(report_paths: Path | Iterable[Path], knowledge_path: Path, ou
     knowledge_counts = extract_knowledge(knowledge_path, output / "catalogos_fuente")
 
     manifest = {
-        "etl": "global_oil_historica",
+        "etl": "dataia_historica",
         "generated_at": datetime.now().astimezone().isoformat(),
         "mode": "extract_transform_homologation_only",
         "client_scope": client_scope,
@@ -371,7 +371,7 @@ def make_artifacts(report_paths: Path | Iterable[Path], knowledge_path: Path, ou
     (output / "reports").mkdir(exist_ok=True)
     (output / "reports" / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     report = [
-        "# Reporte de extracción ETL Global Oil",
+        "# Reporte de extracción ETL Data IA",
         "",
         "Esta ejecución solo extrajo, normalizó y dejó colas de homologación. No escribió en Django ni en PostgreSQL.",
         "",
@@ -394,7 +394,7 @@ def make_artifacts(report_paths: Path | Iterable[Path], knowledge_path: Path, ou
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Extrae y prepara la migración histórica Global Oil sin tocar la base de datos.")
+    parser = argparse.ArgumentParser(description="Extrae y prepara la migración histórica Data IA sin tocar la base de datos.")
     parser.add_argument("--reportes", type=Path, required=True, action="append", help="Excel histórico OA. Repita --reportes para combinar varias entregas sin colisiones de OA.")
     parser.add_argument("--conocimiento", type=Path, required=True, help="Excel técnico: Base_Conocimiento ...xlsx")
     parser.add_argument("--output", type=Path, required=True, help="Directorio de artefactos físicos")

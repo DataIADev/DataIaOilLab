@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -31,14 +32,13 @@ class EmpresaViewSet(viewsets.ModelViewSet):
         queryset = super().get_queryset()
         user = self.request.user
         if user.is_superuser or user.role == User.Role.GLOBAL:
-            # DATAIA Oil Lab is an internal operational tenant.  It must be opted
-            # into explicitly by security screens, otherwise generic company
-            # pickers would incorrectly offer it as a client.
+            # Data IA also manages its own samples and equipment. Other
+            # internal tenants stay hidden from ordinary company pickers.
             if (
                 self.action in {"list", "estadisticas", "buscar"}
                 and str(self.request.query_params.get("include_internal", "")).lower() not in {"1", "true", "yes"}
             ):
-                return queryset.filter(is_internal=False)
+                return queryset.filter(Q(is_internal=False) | Q(is_internal=True, nombre__iexact="DATAIA OIL LAB"))
             return queryset
         return queryset.filter(id=user.empresa_id)
 

@@ -9,11 +9,12 @@ normal reception and laboratory workflow.
 import argparse
 import csv
 import json
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from etl_global_oil_domain import has_source_plate, norm, plate_code, split_machine_and_point
+from etl_global_oil_domain import has_source_plate, homologate_lubricant, norm, plate_code, split_machine_and_point
 from load_global_oil_via_api import Api
 
 
@@ -96,17 +97,31 @@ def unit(value):
 
 def sample_payload(row, point_id, atributos_tecnicos):
     lubricant = norm(row.get("LUBRICANTE"))
+    homologation = homologate_lubricant(lubricant)
+    manufacturer, reference = homologation if homologation and homologation[1] else ("", lubricant)
+    if manufacturer.casefold() == "desconocido":
+        manufacturer = ""
     equipment = norm(row.get("EQUIPO"))
     oil_service = number(row.get("PERIODO DE SERVICIO"))
     equipment_service = number(row.get("PERIODO DE SERVICIO EQUIPO"))
+    source_comments = {
+        column: str(value).strip()
+        for column, value in row.items()
+        if re.fullmatch(r"COM_.+", str(column)) and str(value or "").strip()
+    }
+    source_plate = plate_code(row.get("PLACA"))
     return {
         "fecha_toma": sample_date(row),
         "tipo_muestra": "aceite", "condicion": "usada",
         "contacto_cliente": norm(row.get("CONTACTO")) or None,
-        "equipo_placa": norm(row.get("PLACA")) if equipment == "DESCONOCIDO" else None,
+        # A registered point owns the machine and intentionally clears the
+        # manual-equipment field in the intake serializer.  Preserve PLACA as
+        # manual equipment only for unknown machines; its point-code meaning
+        # is retained separately below and rendered from the actual point.
+        "equipo_placa": source_plate if equipment == "DESCONOCIDO" else None,
         "punto_muestreo": point_id,
-        "lubricante_nuevo": lubricant or None,
-        "referencia_marca": lubricant or None,
+        "lubricante_nuevo": reference or None,
+        "referencia_marca": reference or None,
         "periodo_servicio_aceite": oil_service,
         "unidad_periodo_aceite": unit(row.get("PERIODO DE SERVICIO UNIDAD")),
         "periodo_servicio_equipo": equipment_service,
@@ -114,6 +129,8 @@ def sample_payload(row, point_id, atributos_tecnicos):
         "observaciones": norm(row.get("Observacion")) or None,
         "atributos_tecnicos": atributos_tecnicos,
         "campos_adicionales": {
+            "fabricante": manufacturer or None,
+            "lubricante_origen": lubricant,
             # OA is namespaced by source workbook in the ETL because several
             # yearly exports reuse the same laboratory OA numbering.
             "oa_origen": str(row.get("OA") or "").strip(),
@@ -125,6 +142,8 @@ def sample_payload(row, point_id, atributos_tecnicos):
             "grado_viscosidad_origen": norm(row.get("Viscosidad")),
             "especificacion_origen": norm(row.get("Esp_Cal")),
             "conclusion_origen": norm(row.get("CONCLUSIÓN")),
+            "comentarios_origen": source_comments,
+            "codigo_punto_origen": source_plate or None,
         },
     }
 
@@ -260,14 +279,30 @@ def main():
                 "contacto_nombre": norm(part[0].get("CONTACTO")) or None,
                 "fecha_envio": sample_date(part[0]),
                 "estado": "registrado",
-                "observaciones": f"Migración histórica Global Oil: {company}, {month}, bloque {part_number}.",
+                "observaciones": f"Migración histórica Data IA: {company}, {month}, bloque {part_number}.",
                 "muestras": samples,
             })
             response_samples = batch.get("muestras", [])
             if len(response_samples) != len(part):
                 raise RuntimeError(f"Lote {batch.get('id')}: API devolvió {len(response_samples)} de {len(part)} muestras")
-            for source_row, created in zip(part, response_samples):
-                audit.append({"oa": str(source_row.get("OA")), "muestra": created["id"], "lote": batch["id"]})
+            # The API serializes ``muestras`` using model ordering, not the
+            # order received in this POST.  Pairing by position silently
+            # crossed source rows and sample IDs, then routed results and
+            # conclusions to the wrong samples.  oa_origen is the immutable
+            # import key, so it is the only valid join key here.
+            created_by_oa = {
+                str((created.get("campos_adicionales") or {}).get("oa_origen") or "").strip(): created
+                for created in response_samples
+            }
+            expected_oas = {str(source_row.get("OA") or "").strip() for source_row in part}
+            if set(created_by_oa) != expected_oas or any(not item.get("id") for item in created_by_oa.values()):
+                raise RuntimeError(
+                    f"Lote {batch.get('id')}: no se pudo reconciliar la respuesta por oa_origen; "
+                    f"esperadas={sorted(expected_oas)}, recibidas={sorted(created_by_oa)}"
+                )
+            for source_row in part:
+                oa = str(source_row.get("OA") or "").strip()
+                audit.append({"oa": oa, "muestra": created_by_oa[oa]["id"], "lote": batch["id"]})
     report = args.artifacts / "reports" / "carga_api_muestras.json"
     report.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     rejected_report = args.artifacts / "qa" / "muestras_no_importables.json"

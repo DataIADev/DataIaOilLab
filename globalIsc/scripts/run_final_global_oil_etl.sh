@@ -11,6 +11,7 @@ EMAIL=""
 PASSWORD_ENV="GO_PASSWORD"
 CLIENT_SCOPE="mineros"
 APPLY=false
+RESET=false
 
 usage() {
   cat <<'USAGE'
@@ -25,6 +26,7 @@ Options:
   --password-env NAME      Environment variable containing its password (GO_PASSWORD by default).
   --client-scope SCOPE     mineros (default) or all.
   --apply                  Required: writes through the public API.
+  --reset                  Reset business data before importing (keeps user accounts and passwords).
 USAGE
 }
 
@@ -39,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --password-env) PASSWORD_ENV="$2"; shift 2 ;;
     --client-scope) CLIENT_SCOPE="$2"; shift 2 ;;
     --apply) APPLY=true; shift ;;
+    --reset) RESET=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Opción desconocida: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -53,6 +56,7 @@ done
 
 PASSWORD="${!PASSWORD_ENV:-}"
 [[ -n "$PASSWORD" ]] || { echo "No existe la variable de contraseña $PASSWORD_ENV." >&2; exit 2; }
+[[ ${#PASSWORD} -ge 12 ]] || { echo "La contraseña debe tener al menos 12 caracteres para crear las cuentas iniciales." >&2; exit 2; }
 
 cd "$(dirname "$0")/.."
 ARTIFACTS="outputs/migracion_historica_global_oil"
@@ -71,10 +75,20 @@ run scripts/build_physical_result_payloads.py --artifacts "$ARTIFACTS"
 run scripts/report_machine_history.py --artifacts "$ARTIFACTS"
 run scripts/audit_com_legacy_rules.py --artifacts "$ARTIFACTS"
 
+# Prove the current administrator can authenticate before any reset or write.
+ETL_PREFLIGHT_PASSWORD="$PASSWORD" python -c 'import os,sys; from scripts.load_global_oil_via_api import Api; Api(sys.argv[1],sys.argv[2],os.environ["ETL_PREFLIGHT_PASSWORD"]); print("Acceso de administrador verificado.")' "$BASE_URL" "$EMAIL"
+if [[ "$RESET" == true ]]; then
+  python manage.py reset_to_security_baseline --yes
+fi
+ETL_BOOTSTRAP_PASSWORD="$PASSWORD" python manage.py bootstrap_globaloil_etl_accounts --password-env ETL_BOOTSTRAP_PASSWORD
 run scripts/load_global_oil_via_api.py "${COMMON[@]}" "${AUTH[@]}"
+python manage.py restore_company_admin_memberships
+python manage.py synchronize_import_accounts --preserve-passwords
 run scripts/load_technical_catalogs_via_api.py "${COMMON[@]}" "${AUTH[@]}"
+run scripts/ensure_historical_management_types_via_api.py --base-url "$BASE_URL" --email "$EMAIL" --password "$PASSWORD"
 run scripts/load_compound_tests_via_api.py --base-url "$BASE_URL" "${AUTH[@]}"
 run scripts/load_physical_tests_via_api.py --base-url "$BASE_URL" "${AUTH[@]}"
+run scripts/load_measurement_units_via_api.py --base-url "$BASE_URL" "${AUTH[@]}"
 run scripts/configure_iso4406_limits_via_api.py "${COMMON[@]}" "${AUTH[@]}"
 run scripts/configure_element_limits_via_api.py "${COMMON[@]}" "${AUTH[@]}"
 run scripts/configure_degradation_limits_via_api.py "${COMMON[@]}" "${AUTH[@]}"
@@ -93,8 +107,9 @@ run scripts/invalidate_nondetect_compound_results_via_api.py "${COMMON[@]}" "${A
 run scripts/assign_physical_tests_via_api.py "${COMMON[@]}" "${AUTH[@]}"
 
 export DATAIA_IMPORT_PASSWORD="$PASSWORD"
-run scripts/run_physical_api_shards.py --password-env DATAIA_IMPORT_PASSWORD
+run scripts/run_physical_api_shards.py --password-env DATAIA_IMPORT_PASSWORD --base-url "$BASE_URL" --email "$EMAIL"
 unset DATAIA_IMPORT_PASSWORD
 
 run scripts/advance_historical_reports_via_api.py "${COMMON[@]}" "${AUTH[@]}" --resume
+HISTORICAL_ACCOUNT_PASSWORD="$PASSWORD" python manage.py restore_historical_responsibles --artifacts "$ARTIFACTS"
 python manage.py verify_global_oil_import --artifacts "$ARTIFACTS"

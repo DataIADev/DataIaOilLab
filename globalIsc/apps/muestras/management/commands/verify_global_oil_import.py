@@ -10,7 +10,7 @@ from apps.resultado.api.models.index import Resultado
 
 
 class Command(BaseCommand):
-    help = "Verifica OA, asignaciones y resultados de la migración histórica Global Oil sin escribir datos."
+    help = "Verifica OA, asignaciones y resultados de la migración histórica Data IA sin escribir datos."
 
     def add_arguments(self, parser):
         parser.add_argument("--artifacts", type=Path, default=Path("outputs/migracion_historica_global_oil"))

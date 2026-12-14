@@ -2,11 +2,27 @@
 # It publishes only the ports needed from this computer: PostgreSQL for pgAdmin,
 # HTTP for the Next.js app and Daphne for WebSocket tests.
 services:
+  nginx:
+    container_name: dataia-local-nginx
+    # Local HTTP proxy only. Production TLS certificates live on the server
+    # and are deliberately not required or exposed by the local stack.
+    ports: !override
+      - "127.0.0.1:8080:80"
+    volumes: !override
+      - ./nginx/conf.d/local.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./globalIsc/staticfiles:/usr/src/globalIsc/staticfiles:ro
+
   db:
+    container_name: dataia-local-postgres
     ports:
       - "5433:5432"
 
   web:
+    container_name: dataia-local-backend
+    # ETL local makes many independent API requests.  Four workers preserve
+    # the public HTTP flow while avoiding an artificial single-worker queue.
+    command: gunicorn backend.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 180
     volumes:
       - ./globalIsc:/usr/src/globalIsc
     ports:
@@ -16,9 +32,13 @@ services:
       RUN_MIGRATIONS: "true"
 
   daphne:
+    container_name: dataia-local-daphne
     volumes:
       - ./globalIsc:/usr/src/globalIsc
     ports:
       - "8002:8002"
     environment:
       RUN_MIGRATIONS: "false"
+
+  redis:
+    container_name: dataia-local-redis

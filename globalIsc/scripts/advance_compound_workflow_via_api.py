@@ -67,9 +67,9 @@ def main():
         if str(batch_id) in pending_receptions:
             api.post("lubrication/lab-batch-entries/", {
                 "lote": batch_id, "fecha_recepcion": "2026-09-20",
-                "condiciones_entrega": "Ingreso histórico por ETL Global Oil.",
+                "condiciones_entrega": "Ingreso histórico por ETL Data IA.",
                 "observaciones": "Recepción reproducible para migración histórica.",
-                "campos_adicionales": {"origen": "ETL histórica Global Oil"},
+                "campos_adicionales": {"origen": "ETL histórica Data IA"},
             })
             receptions.append(batch_id)
         items = by_batch.get(batch_id, [])

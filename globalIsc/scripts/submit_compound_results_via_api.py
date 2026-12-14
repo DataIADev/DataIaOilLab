@@ -114,13 +114,13 @@ def main():
                 if submitted_value is None:
                     skipped_invalid_values.append({"key": field["key"], "source_value": value["value"], "reason": "non_numeric_source_value"})
                     continue
-            values.append({"key": field["key"], "value": submitted_value, "observacion": "Importación histórica Global Oil"})
+            values.append({"key": field["key"], "value": submitted_value, "observacion": "Importación histórica Data IA"})
         if not values:
             audit.append({"oa": item["oa"], "test": item["test_code"], "prueba_muestra": sample_test_id, "values": 0, "skipped_invalid_values": skipped_invalid_values})
             report_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             continue
         try:
-            api.post(f"lubrication/result-entry/sample-tests/{sample_test_id}/save-draft/", {"values": values, "observaciones": "Importación histórica Global Oil"})
+            api.post(f"lubrication/result-entry/sample-tests/{sample_test_id}/save-draft/", {"values": values, "observaciones": "Importación histórica Data IA"})
         except RuntimeError as error:
             if args.skip_locked and "no esta disponible para el estado actual" in str(error):
                 audit.append({"oa": item["oa"], "test": item["test_code"], "prueba_muestra": sample_test_id, "values": 0, "skipped_locked": True})

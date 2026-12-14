@@ -4,6 +4,8 @@ import json
 import json
 import logging
 import os
+import re
+import unicodedata
 import uuid
 import zipfile
 from collections import defaultdict
@@ -14,7 +16,8 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.core.files.storage import default_storage
-from django.core.mail import EmailMessage
+from django.core.mail import EmailMultiAlternatives
+from backend.email_templates import transactional_email_html
 from django.db import transaction
 from django.db.models import Count, Max, OuterRef, Prefetch, Q, Subquery
 from django.http import HttpResponse
@@ -49,7 +52,7 @@ from apps.resultado.api.views.index import (
 from apps.resultado.api.models.index import VersionInterpretacion
 from apps.users.api.models.index import User
 from apps.users.api.data_scope import scope_queryset, scope_released_reports_queryset
-from apps.users.api.services import audit_user_action
+from apps.users.api.services import audit_user_action, user_has_permission
 from apps.muestras.services.operational_audit import record_operational_event
 from apps.reporte.report_list_cache import get_report_list, set_report_list
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
@@ -69,6 +72,42 @@ def _interpretation_from_sample(muestra):
     if not isinstance(extra, dict):
         return {}
     return extra.get("interpretacion", {}) or {}
+
+
+def _historical_comment_key(value):
+    """Normalize an OA analysis label so it can match its ``COM_<field>``.
+
+    Historical workbooks use accents, degree symbols and occasional spacing
+    variants (for example, ``Viscosidad Cinemática 100° C``).  The raw
+    laboratory comment remains the source of truth, so matching is tolerant
+    without altering the comment value itself.
+    """
+    text = re.sub(r"\b(?:a|de|del)\b", " ", str(value or ""), flags=re.IGNORECASE)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]", "", text.casefold())
+
+
+def _historical_comment_lookup(muestra):
+    extra = getattr(muestra, "campos_adicionales", None) or {}
+    raw_comments = extra.get("comentarios_origen", {}) if isinstance(extra, dict) else {}
+    if not isinstance(raw_comments, dict):
+        return {}
+    return {
+        _historical_comment_key(column.removeprefix("COM_")): str(value).strip()
+        for column, value in raw_comments.items()
+        if str(column).startswith("COM_")
+        and not re.fullmatch(r"COM_\d+", str(column))
+        and str(value or "").strip()
+    }
+
+
+def _historical_comment_for(lookup, *labels):
+    for label in labels:
+        comment = lookup.get(_historical_comment_key(label))
+        if comment:
+            return comment
+    return ""
 
 
 def _configured_predefined_comments(interpretation):
@@ -94,7 +133,8 @@ def _has_interpretation(muestra):
     if data.get("estado") == "requiere_revision":
         return False
     return bool(
-        data.get("conclusion")
+        data.get("guardada")
+        or data.get("conclusion")
         or data.get("comentario_proveedor")
         or _configured_predefined_comments(data)
         or data.get("comentarios_manuales")
@@ -367,6 +407,8 @@ def _report_comment_class(comment):
         return "warning"
     if comment in ["NO EVALUABLE", "SIN EVALUAR", "INFORMATIVO"]:
         return "neutral"
+    if comment in ["NO DESEADO", "NO_DESEADO", "ALERTA"]:
+        return "warning"
     if comment in ["NORMAL", "ACEPTABLE"]:
         return "normal"
     return "pending"
@@ -518,6 +560,80 @@ def _report_recipient_emails(reporte):
     return emails
 
 
+def _notify_report_transitions(reports, *, publish):
+    """Send one message per recipient, containing only their reports."""
+    grouped = {}
+    without_recipient = 0
+    for report in reports:
+        if publish:
+            recipients = _report_recipient_emails(report)
+        else:
+            owner = report.usuario_emision
+            internal = owner.is_superuser or owner.is_staff or owner.role in (User.Role.GLOBAL, User.Role.LABORATORISTA, User.Role.OPERARIO)
+            recipients = [owner.email] if internal and owner.is_active and owner.email else []
+        if not recipients:
+            without_recipient += 1
+        for email in recipients:
+            key = email.strip().casefold()
+            grouped.setdefault(key, []).append(report)
+
+    failed = 0
+    for recipient, items in grouped.items():
+        subject = "Reportes disponibles en la plataforma" if publish else "Reportes aprobados"
+        intro = "Los siguientes reportes están disponibles para consulta:" if publish else "Se aprobaron los siguientes reportes:"
+        lines = [f"- {item.consecutivo} v{item.version} · muestra {item.muestra_id}" for item in items]
+        url = f"{settings.FRONTEND_URL.rstrip('/')}/reportes"
+        message = "\n".join([intro, *lines, "", f"Consultar reportes: {url}"])
+        try:
+            email = EmailMultiAlternatives(subject, message, settings.DEFAULT_FROM_EMAIL, [recipient])
+            email.attach_alternative(transactional_email_html(subject, message, url, "Ver reportes"), "text/html")
+            if email.send(fail_silently=False) != 1:
+                raise RuntimeError("El servidor no aceptó la notificación.")
+        except Exception:
+            failed += 1
+            logger.exception("No se pudo enviar la notificación de transición de reportes")
+    return {"correos": len(grouped) - failed, "fallidos": failed, "sin_destinatario": without_recipient}
+
+
+def _notify_approved_and_published(approved, published):
+    """One message per address, even when it receives both kinds of event."""
+    grouped = {}
+    missing = 0
+    for reports, kind in ((approved, "aprobado"), (published, "visible")):
+        for report in reports:
+            if kind == "visible":
+                recipients = _report_recipient_emails(report)
+            else:
+                owner = report.usuario_emision
+                internal = owner.is_superuser or owner.is_staff or owner.role in (User.Role.GLOBAL, User.Role.LABORATORISTA, User.Role.OPERARIO)
+                recipients = [owner.email] if internal and owner.is_active and owner.email else []
+            if not recipients:
+                missing += 1
+            for address in recipients:
+                per_report = grouped.setdefault(address.strip().casefold(), {})
+                item = per_report.setdefault(report.pk, {"report": report, "events": set()})
+                item["events"].add(kind)
+    failed = 0
+    for address, items in grouped.items():
+        lines = []
+        for item in items.values():
+            report = item["report"]
+            state = "aprobado y visible" if len(item["events"]) == 2 else next(iter(item["events"]))
+            lines.append(f"- {report.consecutivo} v{report.version} · muestra {report.muestra_id}: {state}")
+        url = f"{settings.FRONTEND_URL.rstrip('/')}/reportes"
+        subject = "Actualización de reportes"
+        message = "\n".join(["Se actualizaron los siguientes reportes:", *lines, "", f"Consultar reportes: {url}"])
+        try:
+            email = EmailMultiAlternatives(subject, message, settings.DEFAULT_FROM_EMAIL, [address])
+            email.attach_alternative(transactional_email_html(subject, message, url, "Ver reportes"), "text/html")
+            if email.send(fail_silently=False) != 1:
+                raise RuntimeError("El servidor no aceptó la notificación.")
+        except Exception:
+            failed += 1
+            logger.exception("No se pudo enviar la notificación de reportes aprobados y publicados")
+    return {"correos": len(grouped) - failed, "fallidos": failed, "sin_destinatario": missing}
+
+
 MAX_SIGNATURE_BYTES = 2 * 1024 * 1024
 ALLOWED_SIGNATURE_FORMATS = {"PNG": ".png", "JPEG": ".jpg"}
 
@@ -599,6 +715,9 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         "versions": "reportes.ver_versiones",
         "upload_signature": "reportes.subir_firma",
         "aprobar": "reportes.aprobar",
+        "bulk_approve": "reportes.aprobar",
+        "bulk_publish": "reportes.publicar_cliente",
+        "bulk_approve_publish": "reportes.aprobar",
         "enviar_aprobacion": "reportes.enviar_email",
         "annul": "reportes.anular",
     }
@@ -876,8 +995,30 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         interpretation = _interpretation_from_sample(muestra)
         if tests is None:
             tests = [item for item in _sample_tests_for_lote(lote) if item["muestra"] == muestra.id] if lote else []
+        historical_comments = _historical_comment_lookup(muestra)
+        tests = [
+            {
+                **item,
+                "comentario_historico": _historical_comment_for(
+                    historical_comments,
+                    (item.get("prueba") or {}).get("nombre_variable"),
+                    (item.get("prueba") or {}).get("acronimo"),
+                ),
+            }
+            for item in tests
+        ]
         equipo = getattr(muestra, "referencia_equipo", None)
         empresa = getattr(lote, "cliente_empresa", None) if lote else None
+        point_assignment = (
+            AsignacionPuntoMuestreo.objects.filter(muestra=muestra, activa=True)
+            .select_related("punto_muestreo")
+            .first()
+        )
+        punto_muestreo = getattr(point_assignment, "punto_muestreo", None)
+        # Historical OA exports call the measurement-point code "PLACA".
+        # A registered point clears the sample's manual plate by design, so
+        # take the displayed plate from that assigned point first.
+        point_code = getattr(punto_muestreo, "codigo", None) or (muestra.campos_adicionales or {}).get("codigo_punto_origen")
 
         comments = {
             "predefinidos": _configured_predefined_comments(interpretation),
@@ -916,7 +1057,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 "condicion": muestra.condicion,
                 "referencia_marca": muestra.referencia_marca,
                 "contacto_cliente": muestra.contacto_cliente,
-                "equipo_placa": muestra.equipo_placa,
+                "equipo_placa": point_code or muestra.equipo_placa,
                 "periodo_servicio_aceite": muestra.periodo_servicio_aceite,
                 "unidad_periodo_aceite": muestra.unidad_periodo_aceite,
                 "periodo_servicio_equipo": muestra.periodo_servicio_equipo,
@@ -926,6 +1067,11 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 "id": getattr(equipo, "id", None),
                 "nombre": getattr(equipo, "nombre", None) or getattr(equipo, "name", None) or muestra.equipo_placa,
                 "codigo": getattr(equipo, "codigo_equipo", None) or getattr(equipo, "codigo", None),
+            },
+            "punto_muestreo": {
+                "id": getattr(punto_muestreo, "id", None),
+                "nombre": getattr(punto_muestreo, "nombre", None),
+                "codigo": point_code,
             },
             "resultados": tests,
             "comentarios": comments,
@@ -952,7 +1098,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         )
         return (last or 0) + 1
 
-    def _create_from_interpretation(self, muestra, request, *, tests=None, version=None, interpretation_version=None):
+    def _create_from_interpretation(self, muestra, request, *, tests=None, version=None, interpretation_version=None, responsable=None):
         version = version or self._next_version(muestra.id)
         interpretation_version = interpretation_version or _interpretation_version_for_report(muestra, request.user)
         snapshot = self._build_snapshot(muestra, request.user, tests=tests)
@@ -973,7 +1119,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         if not firma_ruta:
             firma_ruta = _default_signature_path(request.user)
         firma_ruta = _normalise_signature_path(firma_ruta)
-        responsable = request.data.get("responsable") or _user_name(request.user)
+        responsable = responsable or request.data.get("responsable") or _user_name(request.user)
 
         return Reporte.objects.create(
             muestra=muestra,
@@ -998,18 +1144,29 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         if not muestra_id:
             return Response({"detail": "Debe enviar la muestra."}, status=status.HTTP_400_BAD_REQUEST)
 
-        muestra = self._tenant_samples_queryset().filter(pk=muestra_id).first()
-        if not muestra:
-            return Response({"detail": "Muestra no encontrada."}, status=status.HTTP_404_NOT_FOUND)
-        if muestra.estado_operativo != "activa":
-            return Response({"detail": "No puede generar un reporte para una muestra invalidada."}, status=status.HTTP_409_CONFLICT)
-        if not muestra.is_revisado:
-            return Response({"detail": "No puede generar reporte: la muestra aun no esta revisada."}, status=status.HTTP_400_BAD_REQUEST)
-        if not _has_interpretation(muestra):
-            return Response({"detail": "No puede generar reporte: primero guarde una interpretación válida de la muestra."}, status=status.HTTP_400_BAD_REQUEST)
+        # A report may be generated from this screen while a batch generation
+        # is still finishing.  Lock the sample row, just as the batch flow
+        # does, so both paths serialize the next version calculation instead
+        # of trying to insert the same (muestra, version) pair.
+        with transaction.atomic():
+            muestra = (
+                self._tenant_samples_queryset()
+                .select_related(None)
+                .select_for_update(of=("self",))
+                .filter(pk=muestra_id)
+                .first()
+            )
+            if not muestra:
+                return Response({"detail": "Muestra no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+            if muestra.estado_operativo != "activa":
+                return Response({"detail": "No puede generar un reporte para una muestra invalidada."}, status=status.HTTP_409_CONFLICT)
+            if not muestra.is_revisado:
+                return Response({"detail": "No puede generar reporte: la muestra aun no esta revisada."}, status=status.HTTP_400_BAD_REQUEST)
+            if not _has_interpretation(muestra):
+                return Response({"detail": "No puede generar reporte: primero guarde una interpretación válida de la muestra."}, status=status.HTTP_400_BAD_REQUEST)
 
-        reporte = self._create_from_interpretation(muestra, request)
-        _mark_lote_reported_if_ready(muestra.lote)
+            reporte = self._create_from_interpretation(muestra, request)
+            _mark_lote_reported_if_ready(muestra.lote)
         audit_user_action(request, "report.generated", metadata={"report_id": reporte.pk, "sample_id": muestra.pk})
         record_operational_event(
             actor=request.user,
@@ -1032,6 +1189,12 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["post"], url_path="generate-batch-from-interpretation")
     def generate_batch_from_interpretation(self, request):
         lote_id = request.data.get("lote") or request.data.get("lote_id")
+        selected_samples = request.data.get("muestras")
+        if selected_samples is not None and (not isinstance(selected_samples, list) or not selected_samples or any(not isinstance(item, str) or not item.strip() for item in selected_samples)):
+            return Response({"detail": "Seleccione al menos una muestra válida."}, status=status.HTTP_400_BAD_REQUEST)
+        responsables_por_muestra = request.data.get("responsables_por_muestra") or {}
+        if not isinstance(responsables_por_muestra, dict):
+            raise ValidationError({"responsables_por_muestra": "Debe ser un objeto {muestra: responsable}."})
         if not lote_id:
             return Response({"detail": "Debe enviar el lote."}, status=status.HTTP_400_BAD_REQUEST)
         with transaction.atomic():
@@ -1050,13 +1213,19 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             )
             if not lote:
                 return Response({"detail": "Lote no encontrado."}, status=status.HTTP_404_NOT_FOUND)
-            samples = list(
+            samples_query = (
                 self._tenant_samples_queryset()
                 .select_related(None)
                 .select_for_update(of=("self",))
                 .filter(lote=lote, estado_operativo="activa")
-                .order_by("id")
             )
+            if selected_samples is not None:
+                samples_query = samples_query.filter(pk__in=selected_samples)
+            samples = list(samples_query.order_by("id"))
+            if selected_samples is not None and {str(sample.pk) for sample in samples} != set(selected_samples):
+                return Response({"detail": "Hay muestras inexistentes, inactivas o fuera del lote."}, status=status.HTTP_400_BAD_REQUEST)
+            if not samples:
+                return Response({"detail": "El lote no contiene muestras activas."}, status=status.HTTP_400_BAD_REQUEST)
             not_reviewed = [sample.id for sample in samples if not sample.is_revisado]
             without_interpretation = [sample.id for sample in samples if not _has_interpretation(sample)]
             if not_reviewed or without_interpretation:
@@ -1094,6 +1263,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                     tests=tests_by_sample.get(sample.id, []),
                     version=(latest_report_versions.get(sample.id) or 0) + 1,
                     interpretation_version=latest_interpretations.get(sample.id),
+                    responsable=responsables_por_muestra.get(sample.id),
                 ))
             _mark_lote_reported_if_ready(lote)
         audit_user_action(request, "report.batch_generated", metadata={"batch_id": lote.pk, "report_count": len(reports)})
@@ -1194,6 +1364,89 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             "filter_options": self._dashboard_filter_options(),
         })
 
+    def _bulk_report_action(self, request, publish=False):
+        ids = request.data.get("reportes")
+        if not isinstance(ids, list) or not ids or any(type(item) is not int or item <= 0 for item in ids):
+            return Response({"detail": "Seleccione reportes válidos."}, status=400)
+        with transaction.atomic():
+            reports = list(self._scoped_queryset().select_related(None).select_for_update(of=("self",)).filter(pk__in=ids))
+            if len(reports) != len(set(ids)):
+                return Response({"detail": "Uno o más reportes no existen o no están disponibles."}, status=400)
+            if any(report.estatus == "anulado" or report.muestra.estado_operativo != "activa" for report in reports):
+                return Response({"detail": "No se pueden procesar reportes anulados o con muestras invalidadas."}, status=409)
+            if publish and any(not report.fecha_aprobacion or not report.usuario_aprobacion_id for report in reports):
+                return Response({"detail": "Todos los reportes seleccionados deben estar aprobados antes de publicarlos."}, status=400)
+            now = timezone.now()
+            changed = []
+            for report in reports:
+                if publish:
+                    if report.visible_cliente:
+                        continue
+                    report.visible_cliente = True
+                    report.save(update_fields=["visible_cliente"])
+                    ReporteEnvio.objects.create(reporte=report, canal="app", enviado_por=request.user, estado="enviado")
+                else:
+                    if report.fecha_aprobacion and report.usuario_aprobacion_id:
+                        continue
+                    report.usuario_aprobacion = request.user
+                    report.fecha_aprobacion = now
+                    report.estatus = "aprobado"
+                    report.save(update_fields=["usuario_aprobacion", "fecha_aprobacion", "estatus"])
+                changed.append(report)
+                record_operational_event(
+                    actor=request.user, action="reporte.publicado_cliente" if publish else "reporte.aprobado",
+                    entity_type="reporte", entity_id=report.id, entity_label=f"{report.consecutivo} v{report.version}",
+                    lote=report.lote, muestra=report.muestra, reporte=report,
+                    detail="Reporte publicado en grupo." if publish else "Reporte aprobado en grupo.",
+                )
+            if publish:
+                for lote in {report.lote for report in reports if report.lote_id}:
+                    _mark_lote_reported_if_ready(lote)
+        notification = _notify_report_transitions(changed, publish=publish)
+        return Response({"detail": f"Se procesaron {len(reports)} reportes.", "procesados": len(reports), "notificacion": notification})
+
+    @action(detail=False, methods=["post"], url_path="bulk-approve")
+    def bulk_approve(self, request):
+        return self._bulk_report_action(request)
+
+    @action(detail=False, methods=["post"], url_path="bulk-publish")
+    def bulk_publish(self, request):
+        return self._bulk_report_action(request, publish=True)
+
+    @action(detail=False, methods=["post"], url_path="bulk-approve-publish")
+    def bulk_approve_publish(self, request):
+        if not user_has_permission(request.user, "reportes.publicar_cliente"):
+            return Response({"detail": "No tiene permiso para publicar reportes."}, status=403)
+        ids = request.data.get("reportes")
+        if not isinstance(ids, list) or not ids or any(type(item) is not int or item <= 0 for item in ids):
+            return Response({"detail": "Seleccione reportes válidos."}, status=400)
+        approved, published = [], []
+        with transaction.atomic():
+            reports = list(self._scoped_queryset().select_related(None).select_for_update(of=("self",)).filter(pk__in=ids))
+            if len(reports) != len(set(ids)):
+                return Response({"detail": "Uno o más reportes no existen o no están disponibles."}, status=400)
+            if any(report.estatus == "anulado" or report.muestra.estado_operativo != "activa" for report in reports):
+                return Response({"detail": "No se pueden procesar reportes anulados o con muestras invalidadas."}, status=409)
+            now = timezone.now()
+            for report in reports:
+                if not report.fecha_aprobacion or not report.usuario_aprobacion_id:
+                    report.usuario_aprobacion = request.user
+                    report.fecha_aprobacion = now
+                    report.estatus = "aprobado"
+                    report.save(update_fields=["usuario_aprobacion", "fecha_aprobacion", "estatus"])
+                    approved.append(report)
+                    record_operational_event(actor=request.user, action="reporte.aprobado", entity_type="reporte", entity_id=report.id, entity_label=f"{report.consecutivo} v{report.version}", lote=report.lote, muestra=report.muestra, reporte=report, detail="Reporte aprobado en grupo.")
+                if not report.visible_cliente:
+                    report.visible_cliente = True
+                    report.save(update_fields=["visible_cliente"])
+                    published.append(report)
+                    ReporteEnvio.objects.create(reporte=report, canal="app", enviado_por=request.user, estado="enviado")
+                    record_operational_event(actor=request.user, action="reporte.publicado_cliente", entity_type="reporte", entity_id=report.id, entity_label=f"{report.consecutivo} v{report.version}", lote=report.lote, muestra=report.muestra, reporte=report, detail="Reporte publicado en grupo.")
+            for lote in {report.lote for report in published if report.lote_id}:
+                _mark_lote_reported_if_ready(lote)
+        notification = _notify_approved_and_published(approved, published)
+        return Response({"detail": f"Se procesaron {len(reports)} reportes.", "procesados": len(reports), "notificacion": notification})
+
     @action(detail=True, methods=["post"], url_path="publish-client")
     def publish_client(self, request, pk=None):
         reporte = self.get_object()
@@ -1204,6 +1457,10 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 {"detail": "El reporte debe estar aprobado antes de publicarlo al cliente."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if reporte.visible_cliente:
+            data = dict(ReporteSerializer(reporte, context=self.get_serializer_context()).data)
+            data["notificacion"] = {"correos": 0, "fallidos": 0, "sin_destinatario": 0}
+            return Response(data)
         reporte.visible_cliente = True
         reporte.save(update_fields=["visible_cliente"])
         _mark_lote_reported_if_ready(reporte.lote)
@@ -1221,7 +1478,9 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             before={"visible_cliente": False},
             after={"visible_cliente": True},
         )
-        return Response(ReporteSerializer(reporte, context=self.get_serializer_context()).data)
+        data = dict(ReporteSerializer(reporte, context=self.get_serializer_context()).data)
+        data["notificacion"] = _notify_report_transitions([reporte], publish=True)
+        return Response(data)
 
     @action(detail=True, methods=["post"], url_path="unpublish-client")
     def unpublish_client(self, request, pk=None):
@@ -1288,12 +1547,13 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             if pdf_result.get("error"):
                 raise RuntimeError(pdf_result["error"])
 
-            email = EmailMessage(
+            email = EmailMultiAlternatives(
                 subject,
                 message,
                 getattr(settings, "DEFAULT_FROM_EMAIL", None),
                 recipients,
             )
+            email.attach_alternative(transactional_email_html(subject, message, download_url, "Consultar reporte"), "text/html")
             email.attach(
                 f"{reporte.consecutivo}_v{reporte.version}.pdf",
                 pdf_result["pdf"],
@@ -1475,12 +1735,15 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
 
         try:
             content, filename, content_type = self._batch_file(lote, reports, file_format)
-            email = EmailMessage(
-                f"Reportes aprobados del lote {lote.id}",
-                request.data.get("message") or f"Se adjuntan los reportes aprobados de las {len(reports)} muestras del lote {lote.id}.",
+            subject = f"Reportes aprobados del lote {lote.id}"
+            message = request.data.get("message") or f"Se adjuntan los reportes aprobados de las {len(reports)} muestras del lote {lote.id}."
+            email = EmailMultiAlternatives(
+                subject,
+                message,
                 getattr(settings, "DEFAULT_FROM_EMAIL", None),
                 recipients,
             )
+            email.attach_alternative(transactional_email_html(subject, message), "text/html")
             email.attach(filename, content, content_type)
             email.send(fail_silently=False)
         except Exception as exc:
@@ -1549,6 +1812,12 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def aprobar(self, request, pk=None):
         reporte = self.get_object()
+        if reporte.estatus == "anulado" or reporte.muestra.estado_operativo != "activa":
+            return Response({"detail": "No se puede aprobar un reporte anulado o de una muestra invalidada."}, status=409)
+        if reporte.fecha_aprobacion and reporte.usuario_aprobacion_id:
+            data = dict(ReporteSerializer(reporte, context=self.get_serializer_context()).data)
+            data["notificacion"] = {"correos": 0, "fallidos": 0, "sin_destinatario": 0}
+            return Response(data)
         previous_status = reporte.estatus
         reporte.usuario_aprobacion = request.user
         reporte.fecha_aprobacion = timezone.now()
@@ -1568,7 +1837,9 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             before={"estatus": previous_status},
             after={"estatus": "aprobado"},
         )
-        return Response(ReporteSerializer(reporte, context=self.get_serializer_context()).data)
+        data = dict(ReporteSerializer(reporte, context=self.get_serializer_context()).data)
+        data["notificacion"] = _notify_report_transitions([reporte], publish=False)
+        return Response(data)
 
     @action(detail=True, methods=["post"])
     def enviar_aprobacion(self, request, pk=None):
@@ -1720,13 +1991,18 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         """)
         return fallback.render(Context(context))
 
-    def _result_structure_rows(self, item, nombre, metodo, unidad, parent_limit, parent_estado):
+    def _result_structure_rows(self, item, nombre, metodo, unidad, parent_limit, parent_estado, historical_comments=None):
         evaluation = item.get("evaluacion_limite") or {}
         details = item.get("limite_detalles") or evaluation.get("details") or []
         result_outcomes = (
             evaluation.get("result_outcomes")
             or (evaluation.get("raw") or {}).get("result_outcomes")
             or []
+        )
+        historical_comment = item.get("comentario_historico") or _historical_comment_for(
+            historical_comments or {},
+            nombre,
+            (item.get("prueba") or {}).get("acronimo"),
         )
         fallback_row = {
             "id": item.get("id"),
@@ -1736,8 +2012,8 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             "resultado": item.get("resultado_resumen") or "-",
             "unidad": unidad,
             "limite": parent_limit,
-            "comentario": parent_estado,
-            "comentario_class": _report_comment_class(parent_estado),
+            "comentario": historical_comment or parent_estado,
+            "comentario_class": _report_comment_class(historical_comment or parent_estado),
             "comentario_detalle": "",
             "campos": [],
         }
@@ -1824,6 +2100,9 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 "resultado": value if value not in [None, ""] else "-",
                 "unidad": field_unit if field_unit not in [None, ""] else "-",
                 "status": field_status,
+                "comentario_historico": _historical_comment_for(
+                    historical_comments or {}, field_label, detail.get("field"), detail.get("componente")
+                ),
                 "status_class": _report_comment_class(field_status),
                 "reason": detail.get("reason") or "",
                 **_report_limit_bands(detail),
@@ -1882,6 +2161,17 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                             field = field_by_label.get(normalized(token.get("valor")))
                         if field:
                             display_tokens.append({"type": "field", "field": field})
+            # An omitted component must not leave leading, trailing or doubled
+            # separators in the report's authored composite layout.
+            cleaned_tokens = []
+            for token in display_tokens:
+                if token["type"] == "field":
+                    cleaned_tokens.append(token)
+                elif cleaned_tokens and cleaned_tokens[-1]["type"] == "field":
+                    cleaned_tokens.append(token)
+            if cleaned_tokens and cleaned_tokens[-1]["type"] != "field":
+                cleaned_tokens.pop()
+            display_tokens = cleaned_tokens
             if not display_tokens:
                 for field_index, field in enumerate(fields):
                     if field_index:
@@ -1903,7 +2193,15 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 (hierarchy_outcome or {}).get("estado"),
                 (hierarchy_outcome or {}).get("passed"),
             ) if hierarchy_outcome else None
-            if hierarchy_status:
+            source_comments = [field["comentario_historico"] for field in fields if field.get("comentario_historico")]
+            unique_source_comments = list(dict.fromkeys(source_comments))
+            if historical_comment:
+                estado = historical_comment
+            elif len(unique_source_comments) == 1:
+                estado = unique_source_comments[0]
+            elif len(unique_source_comments) > 1:
+                estado = "MIXTO"
+            elif hierarchy_status:
                 estado = hierarchy_status
             elif "CRÍTICO" in states:
                 estado = "CRÍTICO"
@@ -1960,9 +2258,18 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         equipo = snapshot.get("equipo", {})
         comentarios = snapshot.get("comentarios", {})
         resultados = snapshot.get("resultados", [])
+        historical_comments = _historical_comment_lookup(reporte.muestra)
 
         pruebas = []
-        for item in resultados:
+        for raw_item in resultados:
+            item = {
+                **raw_item,
+                "comentario_historico": raw_item.get("comentario_historico") or _historical_comment_for(
+                    historical_comments,
+                    (raw_item.get("prueba") or {}).get("nombre_variable"),
+                    (raw_item.get("prueba") or {}).get("acronimo"),
+                ),
+            }
             prueba = item.get("prueba", {})
             nombre = prueba.get("nombre_variable") or prueba.get("acronimo") or "-"
             metodo = item.get("metodo_codigo") or item.get("metodo") or "-"
@@ -1970,7 +2277,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             limite = _clean_limit_label(item.get("limite_resumen") or (item.get("evaluacion_limite") or {}).get("summary") or "-")
             estado = self._estado_reporte(item.get("estado_limite"))
 
-            pruebas.extend(self._result_structure_rows(item, nombre, metodo, unidad, limite, estado))
+            pruebas.extend(self._result_structure_rows(item, nombre, metodo, unidad, limite, estado, historical_comments))
 
         comments = (comentarios.get("predefinidos") or []) + (comentarios.get("manuales") or [])
         conclusion = comentarios.get("conclusion") or reporte.conclusiones or ""
@@ -2000,7 +2307,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             except Exception:
                 firma_src = firma_url
 
-        logo_global = "/media/templates/logo-dataia.png"
+        logo_global = f"/media/templates/{settings.REPORT_LOGO_FILENAME}"
         logo_report = "/media/templates/icon-report.png"
 
         return {
@@ -2016,6 +2323,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 "logo_global": logo_global,
                 "logo_report": logo_report,
                 "firma_url": firma_src,
+                "firma_historica_no_verificada": firma_path.startswith("firmas_usuarios/historicas/") if firma_url else False,
             },
             "muestra_info": muestra,
             "equipo_info": equipo,
@@ -2023,7 +2331,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             "lubricante_info": {"nombre_comercial": muestra.get("referencia_marca") or "N/A"},
             "pruebas_estructuradas": pruebas,
             "observaciones": "\n".join(comments) or "No hay comentarios registrados",
-            "comentarios_lista": comments,
+            "comentarios_lista": comments or ["No hay comentarios registrados"],
             "conclusiones": conclusion or "No hay conclusiones registradas",
             "responsable": getattr(reporte, "Responsable", None) or _user_name(reporte.usuario_emision) or "Responsable",
             "empresa": empresa.get("nombre") or "N/A",
@@ -2032,6 +2340,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             "fecha_emision": reporte.fecha_emision.strftime("%d/%m/%Y") if reporte.fecha_emision else "N/A",
             "muestra": muestra,
             "fecha_toma": _format_report_date(muestra.get("fecha_toma")),
+            "logo_global": logo_global,
             "trend_charts": trend_charts,
         }
 
