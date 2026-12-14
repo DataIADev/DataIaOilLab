@@ -62,12 +62,13 @@ class Command(BaseCommand):
         companies = {}
         for name, nit, is_internal in (GLOBAL_COMPANY, MINEROS_COMPANY):
             company, _ = Empresa.objects.update_or_create(
-                nombre=name,
+                nombre__iexact=name,
+                is_internal=is_internal,
                 defaults={
+                    "nombre": name,
                     "nit": nit,
                     "email": "contacto@dataia.local" if is_internal else "contacto@minas-prueba.local",
                     "is_active": True,
-                    "is_internal": is_internal,
                     "status": Empresa.Status.ACTIVE,
                 },
             )

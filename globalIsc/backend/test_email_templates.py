@@ -7,7 +7,8 @@ class TransactionalEmailTests(SimpleTestCase):
     @override_settings(REPORT_BRAND="globaloil")
     def test_html_escapes_message_and_contains_action(self):
         html = transactional_email_html("Invitación", "Hola <cliente>", "https://example.com/activate?a=1&b=2", "Activar")
-        self.assertIn("Global Oil", html)
+        self.assertIn("DATAIA Oil Lab", html)
+        self.assertNotIn("Global Oil", html)
         self.assertIn("&lt;cliente&gt;", html)
         self.assertIn("https://example.com/activate?a=1&amp;b=2", html)
         self.assertNotIn("Hola <cliente>", html)

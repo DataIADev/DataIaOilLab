@@ -23,10 +23,22 @@ class BootstrapGlobalOilEtlAccountsTests(TestCase):
     @patch.dict(os.environ, {"ETL_BOOTSTRAP_PASSWORD": "Bootstrap-password-123!", "ETL_ACCOUNT_PASSWORD": "Bootstrap-password-123!"})
     def test_global_staff_roles_passwords_and_custom_grants_survive_rerun(self):
         call_command("bootstrap_globaloil_etl_accounts", "--reset-passwords", stdout=StringIO())
-        owner = User.objects.get(email="hpayan@globallubricantes.com")
+        owner = User.objects.get(email="admin@dataia.local")
         self.assertTrue(owner.is_superuser)
         self.assertEqual(UserCompanyProfile.objects.get(user=owner).role.code, "admin_global")
-        for email, role_code in (("ventas1@globallubricantes.com", "ventas_global"), ("cconformidad@globallubricantes.com", "conformidad_global")):
+        # These roles are seeded, but their users are assigned by the administrator.
+        staff = (("ventas@dataia.local", "ventas_global"), ("conformidad@dataia.local", "conformidad_global"))
+        for email, role_code in staff:
+            user = User.objects.create_user(
+                email=email, password="Initial-test-password!", role=User.Role.OPERARIO,
+                empresa=owner.empresa, is_active=True,
+            )
+            UserCompanyProfile.objects.create(
+                user=user, empresa=owner.empresa, role=SecurityRole.objects.get(code=role_code),
+                status=UserCompanyProfile.Status.ACTIVE,
+            )
+        call_command("synchronize_import_accounts", stdout=StringIO())
+        for email, role_code in staff:
             user = User.objects.get(email=email)
             self.assertTrue(user.check_password("Bootstrap-password-123!"))
             self.assertFalse(user.is_superuser)
@@ -39,22 +51,25 @@ class BootstrapGlobalOilEtlAccountsTests(TestCase):
         call_command("bootstrap_globaloil_etl_accounts", stdout=StringIO())
         call_command("synchronize_import_accounts", stdout=StringIO())
         self.assertFalse(SecurityRolePermission.objects.get(role=role, permission__code="reportes.ver").allowed)
-        self.assertEqual(UserCompanyProfile.objects.get(user__email="ventas1@globallubricantes.com").role.code, "ventas_global")
+        for email, role_code in staff:
+            self.assertEqual(UserCompanyProfile.objects.get(user__email=email).role.code, role_code)
 
     @patch.dict(os.environ, {"ETL_BOOTSTRAP_PASSWORD": "Bootstrap-password-123!"})
     def test_creates_idempotent_access_baseline(self):
+        internal, _ = Empresa.objects.get_or_create(nombre="DATAIA Oil Lab", is_internal=True)
         call_command("bootstrap_globaloil_etl_accounts", "--reset-passwords", stdout=StringIO())
         call_command("bootstrap_globaloil_etl_accounts", stdout=StringIO())
 
-        self.assertEqual(Empresa.objects.filter(nombre="Global Oil").count(), 1)
-        self.assertEqual(Empresa.objects.filter(nombre="MINEROS ALUVIAL S.A.S.").count(), 1)
+        self.assertEqual(Empresa.objects.get(nombre__iexact="DATAIA OIL LAB").pk, internal.pk)
+        self.assertEqual(Empresa.objects.filter(nombre="EMPRESA DE MINAS DE PRUEBA").count(), 1)
         self.assertEqual(User.objects.filter(email__in=[
-            "admin@globaloil.local",
-            "laboratorista@globaloil.local",
-            "admin@minerosaluvial.local",
-            "muestras@minerosaluvial.local",
+            "admin@dataia.local",
+            "laboratorista@dataia.local",
+            "admin@minas-prueba.local",
+            "muestras@minas-prueba.local",
         ]).count(), 4)
-        global_admin = User.objects.get(email="admin@globaloil.local")
+        global_admin = User.objects.get(email="admin@dataia.local")
+        self.assertEqual(global_admin.empresa_id, internal.pk)
         self.assertTrue(global_admin.is_superuser)
         self.assertTrue(global_admin.check_password("Bootstrap-password-123!"))
         self.assertTrue(global_admin.empresa.is_internal)
@@ -62,7 +77,7 @@ class BootstrapGlobalOilEtlAccountsTests(TestCase):
             UserCompanyProfile.objects.get(user=global_admin).role.code,
             "admin_global",
         )
-        mineros = Empresa.objects.get(nombre="MINEROS ALUVIAL S.A.S.")
+        mineros = Empresa.objects.get(nombre="EMPRESA DE MINAS DE PRUEBA")
         self.assertFalse(mineros.is_internal)
         self.assertEqual(
             set(UserCompanyProfile.objects.filter(empresa=mineros).values_list("role__code", flat=True)),
@@ -78,7 +93,7 @@ class BootstrapGlobalOilEtlAccountsTests(TestCase):
         internal = User.objects.create_user(email="interno@example.com", password="password", role=User.Role.LABORATORISTA, is_active=True)
         call_command("bootstrap_globaloil_etl_accounts", stdout=StringIO())
         internal.refresh_from_db()
-        self.assertEqual(internal.empresa.nombre, "Global Oil")
+        self.assertEqual(internal.empresa.nombre, "DATAIA OIL LAB")
         profile = UserCompanyProfile.objects.get(user=internal, empresa=internal.empresa)
         self.assertEqual(profile.role.code, "laboratorista")
         call_command("synchronize_import_accounts", stdout=StringIO())
