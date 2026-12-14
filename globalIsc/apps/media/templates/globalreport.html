@@ -238,6 +238,10 @@
   .result-layout .field-value {
     display: inline;
     padding: 1px 2px;
+    /* The result is raw measured data.  Its colour must not compete with
+       the evaluation, which is communicated exclusively in ESTADO. */
+    background: transparent;
+    color: #000;
   }
 
   .result-layout .separator {
@@ -409,7 +413,7 @@
   <table class="header">
     <tr>
       <td class="header-logo-cell">
-        <img class="logo-global" src="./logo-dataia.png">
+        <img class="logo-global" src="{{ logo_global }}">
         <div class="company-small">
           <strong>NIT: 830135980-4</strong><br>
           Parque Industrial Ciem Oikos de Occidente<br>
@@ -481,7 +485,7 @@
         <th class="result-col">RESULTADO</th>
         <th class="unit-col">UNIDADES</th>
         <th class="bands-col">BANDAS DE EVALUACIÓN</th>
-        <th class="comment-col">ESTADO</th>
+        <th class="comment-col">COMENTARIO</th>
       </tr>
     </thead>
     <tbody>
@@ -498,7 +502,7 @@
                   <div class="result-layout">
                     {% for token in row.display_tokens %}
                       {% if token.type == "field" %}
-                        <span class="field-value status-{{ token.field.status_class }}">{{ token.field.resultado|default:"-" }}</span>
+                        <span class="field-value">{{ token.field.resultado|default:"-" }}</span>
                       {% elif token.type == "break" %}
                         <span class="layout-break"></span>
                       {% else %}
@@ -537,7 +541,7 @@
                   <div class="result-layout">
                     {% for token in prueba.display_tokens %}
                       {% if token.type == "field" %}
-                        <span class="field-value status-{{ token.field.status_class }}">{{ token.field.resultado|default:"-" }}</span>
+                        <span class="field-value">{{ token.field.resultado|default:"-" }}</span>
                       {% elif token.type == "break" %}
                         <span class="layout-break"></span>
                       {% else %}

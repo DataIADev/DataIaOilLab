@@ -34,15 +34,13 @@ ENVIRONMENT = os.getenv("DJANGO_ENV", "development").strip().lower()
 IS_PRODUCTION = ENVIRONMENT == "production"
 DEBUG = env_bool("DJANGO_DEBUG", not IS_PRODUCTION)
 
-# Global Oil is the application default in every environment.  A separate
-# deployment may deliberately opt into Dataia by setting REPORT_BRAND=dataia;
-# production by itself must never change a customer's report identity.
+# Data IA is the default identity for this deployment.
 REPORT_BRAND = os.getenv(
     "REPORT_BRAND",
-    "globaloil",
+    "dataia",
 ).strip().lower()
 if REPORT_BRAND not in {"globaloil", "dataia"}:
-    REPORT_BRAND = "globaloil"
+    REPORT_BRAND = "dataia"
 REPORT_LOGO_FILENAME = f"logo-{REPORT_BRAND}.png"
 
 
