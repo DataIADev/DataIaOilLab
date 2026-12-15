@@ -56,11 +56,12 @@ jobs:
           git merge --ff-only "$1"
           test "$(git rev-parse HEAD)" = "$1"
           test -f .env
-          test -f /etc/letsencrypt/live/dataiaengineeringlab.com/fullchain.pem
+          
           docker network inspect dataia-edge >/dev/null
           docker inspect -f '{{.State.Running}}' frontend | grep -qx true
           compose() { docker compose -p dataialab-prod -f docker-compose.prod.yml -f docker-compose.dataia.yml "$@"; }
           compose build nginx
+          compose run --rm --no-deps nginx nginx -t
           compose up -d --no-build db redis web daphne nginx
           healthy=""
           for attempt in $(seq 1 30); do
