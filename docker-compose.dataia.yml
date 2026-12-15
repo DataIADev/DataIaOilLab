@@ -1,0 +1,24 @@
+# VPS DataIA only. Use together with docker-compose.prod.yml.
+services:
+  nginx:
+    networks:
+      - default
+      - dataia-edge
+  web:
+    image: dataia-oil-lab-backend:production
+    command: gunicorn backend.wsgi:application --bind 0.0.0.0:8000 --workers 2 --timeout 600
+    volumes:
+      - ./globalIsc/staticfiles:/usr/src/globalIsc/staticfiles
+      - ./globalIsc/apps/media/firmas:/usr/src/globalIsc/apps/media/firmas
+      - ./globalIsc/apps/media/firmas_usuarios:/usr/src/globalIsc/apps/media/firmas_usuarios
+      - ./globalIsc/apps/media/reportes:/usr/src/globalIsc/apps/media/reportes
+  daphne:
+    image: dataia-oil-lab-backend:production
+    volumes:
+      - ./globalIsc/apps/media/firmas:/usr/src/globalIsc/apps/media/firmas
+      - ./globalIsc/apps/media/firmas_usuarios:/usr/src/globalIsc/apps/media/firmas_usuarios
+      - ./globalIsc/apps/media/reportes:/usr/src/globalIsc/apps/media/reportes
+networks:
+  dataia-edge:
+    external: true
+    name: dataia-edge

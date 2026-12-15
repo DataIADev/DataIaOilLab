@@ -25,6 +25,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copiar el resto del proyecto
 COPY . .
 
+RUN sed -i 's/\r$//' entrypoint.sh && chmod +x entrypoint.sh
+
 ENTRYPOINT [ "/usr/src/globalIsc/entrypoint.sh" ]
 
 

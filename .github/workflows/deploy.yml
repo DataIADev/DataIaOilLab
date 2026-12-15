@@ -1,72 +1,79 @@
 name: Backend Deploy
-
 on:
   workflow_run:
-    workflows:
-      - Backend CI
-    types:
-      - completed
-    branches:
-      - master
-
+    workflows: [Backend CI]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
 concurrency:
   group: backend-production
   cancel-in-progress: false
-
 jobs:
   deploy:
-    name: deploy-production
     if: >-
+      vars.DEPLOY_ENABLED == 'true' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push'
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     environment: production
-
     steps:
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v4
+      - uses: actions/checkout@v4
         with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-          ping: 100.120.11.53
-
-      - name: Verify SSH connectivity
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Build backend image
+        run: docker build -t dataia-oil-lab-backend:production ./globalIsc
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
         run: |
-          timeout 30 bash -c 'echo > /dev/tcp/100.120.11.53/22'
-          echo "SSH de Fedora accesible"
-
-      - name: Deploy backend to this server
-        uses: appleboy/ssh-action@v1.2.5
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          port: ${{ secrets.SSH_PORT }}
-          script: |
-            set -eu
-            cd /home/luismolina/servidor/apps/globaloil/backend
-            git fetch origin master
-            git switch master
-            git pull --ff-only origin master
-
-            docker compose -p globaloil-home -f docker-compose.prod.yml -f docker-compose.home.yml up -d --build --force-recreate web daphne
-
-            healthy=""
-            for attempt in $(seq 1 20); do
-              if docker compose -p globaloil-home -f docker-compose.prod.yml -f docker-compose.home.yml exec -T web python -c "import urllib.request; req=urllib.request.Request('http://127.0.0.1:8000/api/health/', headers={'Host':'globaloil.luismolinatest.com','X-Forwarded-Proto':'https'}); r=urllib.request.urlopen(req, timeout=5); print(r.read().decode()); assert r.status == 200"; then
-                healthy="yes"
-                break
-              fi
-              echo "Intento ${attempt}/20 falló; reintentando en 3 segundos..."
-              sleep 3
-            done
-
-            if [ -z "$healthy" ]; then
-              echo "La comprobación de salud del backend falló."
-              docker compose -p globaloil-home -f docker-compose.prod.yml -f docker-compose.home.yml logs --tail=100 web
-              exit 1
+          set -eu
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/dataia_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/dataia_deploy ~/.ssh/known_hosts
+          printf 'Host dataia-vps\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile ~/.ssh/dataia_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  BatchMode yes\n' "$VPS_HOST" "$VPS_USER" "$VPS_PORT" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          ssh dataia-vps 'docker version >/dev/null'
+      - name: Transfer image
+        run: |
+          set -o pipefail
+          docker save dataia-oil-lab-backend:production | gzip -1 | ssh dataia-vps 'gzip -dc | docker load'
+      - name: Deploy backend
+        env:
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          ssh dataia-vps bash -s -- "$DEPLOY_SHA" <<'REMOTE'
+          set -eu
+          cd /opt/dataia/oil-lab/backend
+          git fetch origin main
+          git merge --ff-only "$1"
+          test "$(git rev-parse HEAD)" = "$1"
+          test -f .env
+          test -f /etc/letsencrypt/live/dataialab.com/fullchain.pem
+          docker network inspect dataia-edge >/dev/null
+          docker inspect -f '{{.State.Running}}' frontend | grep -qx true
+          compose() { docker compose -p dataialab-prod -f docker-compose.prod.yml -f docker-compose.dataia.yml "$@"; }
+          compose build nginx
+          compose up -d --no-build db redis web daphne nginx
+          healthy=""
+          for attempt in $(seq 1 30); do
+            if compose exec -T web python -c "import urllib.request; req=urllib.request.Request('http://127.0.0.1:8000/api/health/', headers={'Host':'dataialab.com','X-Forwarded-Proto':'https'}); r=urllib.request.urlopen(req, timeout=5); assert r.status == 200"; then
+              healthy=yes
+              break
             fi
-
-            docker compose -p globaloil-home -f docker-compose.prod.yml -f docker-compose.home.yml ps web daphne
-            docker compose -p globaloil-home -f docker-compose.prod.yml -f docker-compose.home.yml logs --tail=50 web daphne || true
+            sleep 3
+          done
+          if [ -z "$healthy" ]; then
+            compose logs --tail=60 web
+            exit 1
+          fi
+          compose exec -T nginx nginx -t
+          compose ps
+          REMOTE
