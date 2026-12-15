@@ -56,7 +56,7 @@ jobs:
           git merge --ff-only "$1"
           test "$(git rev-parse HEAD)" = "$1"
           test -f .env
-          test -f /etc/letsencrypt/live/dataialab.com/fullchain.pem
+          test -f /etc/letsencrypt/live/dataiaengineeringlab.com/fullchain.pem
           docker network inspect dataia-edge >/dev/null
           docker inspect -f '{{.State.Running}}' frontend | grep -qx true
           compose() { docker compose -p dataialab-prod -f docker-compose.prod.yml -f docker-compose.dataia.yml "$@"; }
@@ -64,7 +64,7 @@ jobs:
           compose up -d --no-build db redis web daphne nginx
           healthy=""
           for attempt in $(seq 1 30); do
-            if compose exec -T web python -c "import urllib.request; req=urllib.request.Request('http://127.0.0.1:8000/api/health/', headers={'Host':'dataialab.com','X-Forwarded-Proto':'https'}); r=urllib.request.urlopen(req, timeout=5); assert r.status == 200"; then
+            if compose exec -T web python -c "import urllib.request; req=urllib.request.Request('http://127.0.0.1:8000/api/health/', headers={'Host':'dataiaengineeringlab.com','X-Forwarded-Proto':'https'}); r=urllib.request.urlopen(req, timeout=5); assert r.status == 200"; then
               healthy=yes
               break
             fi
