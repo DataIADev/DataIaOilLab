@@ -35,13 +35,7 @@ IS_PRODUCTION = ENVIRONMENT == "production"
 DEBUG = env_bool("DJANGO_DEBUG", not IS_PRODUCTION)
 
 # Data IA is the default identity for this deployment.
-REPORT_BRAND = os.getenv(
-    "REPORT_BRAND",
-    "dataia",
-).strip().lower()
-if REPORT_BRAND not in {"globaloil", "dataia"}:
-    REPORT_BRAND = "dataia"
-REPORT_LOGO_FILENAME = f"logo-{REPORT_BRAND}.png"
+REPORT_LOGO_FILENAME = "logo-dataia.png"
 
 
 def required_env(name):

@@ -9,7 +9,6 @@ from django.db.models import Q
 
 PUBLIC_TEMPLATE_ASSETS = {
     "templates/logo-dataia.png",
-    "templates/logo-globaloil.png",
     "templates/icon-report.png",
 }
 

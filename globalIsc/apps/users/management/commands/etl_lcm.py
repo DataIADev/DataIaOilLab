@@ -18,9 +18,10 @@ from apps.users.api.models.index import SecurityRole, User
 from apps.users.api.services import ensure_user_profile, seed_default_permissions
 from scripts.lcm_catalogs import COMPANIES, load_catalogs
 
+LAB_EMAIL = "laboratorio@lubricaciondeclasemundial.com"
 ADMINS = (
     ("Luisa", "Mangones", "tribologolidermedellin@lubricaciondeclasemundial.com"),
-    ("Roxana", "Rodelo", "laboratorio@lubricaciondeclasemundial.com"),
+    ("Roxana", "Rodelo", LAB_EMAIL),
 )
 
 
@@ -87,7 +88,7 @@ def account(company, role, name, email, credentials, last_name=""):
 def initialize(credentials):
     call_command("flush", interactive=False, verbosity=0)
     seed_default_permissions()
-    lab = Empresa.objects.create(nombre="Laboratorio LCM", is_internal=True)
+    lab = Empresa.objects.create(nombre="Laboratorio LCM", is_internal=True, email=LAB_EMAIL)
     role = SecurityRole.objects.get(legacy_role=User.Role.GLOBAL)
     role.name = "Administrador de laboratorio"
     role.save(update_fields=["name"])
@@ -100,7 +101,7 @@ def customers(api, credentials):
     loader = SecurityRole.objects.get(code="empresa_carga_muestras")
     reader = SecurityRole.objects.get(code="empresa_consulta")
     for n, name in enumerate(COMPANIES, 1):
-        row = api.post("companies/", nombre=name, is_active=True)
+        row = api.post("companies/", nombre=name, email=f"contacto{n}@lcm.example.com", is_active=True)
         company = Empresa.objects.get(pk=row["id"], nombre=name, is_internal=False)
         with transaction.atomic():
             account(company, loader, "Registro de muestras", f"carga{n}@lcm.example.com", credentials)
@@ -136,6 +137,11 @@ def verify():
     admins = User.objects.filter(role=User.Role.GLOBAL, empresa__is_internal=True)
     if sorted(admins.values_list("first_name", "last_name", "email")) != sorted(ADMINS):
         raise CommandError("Las cuentas administrativas no corresponden a las de LCM.")
+    if not Empresa.objects.filter(is_internal=True, nombre="Laboratorio LCM", email=LAB_EMAIL).exists():
+        raise CommandError("Revise el correo de Laboratorio LCM.")
+    for n, name in enumerate(COMPANIES, 1):
+        if not Empresa.objects.filter(is_internal=False, nombre=name, email=f"contacto{n}@lcm.example.com").exists():
+            raise CommandError(f"Revise el correo de {name}.")
     for company in Empresa.objects.filter(is_internal=False):
         roles = company.user_set.values_list("company_profiles__role__code", flat=True)
         if sorted(roles) != ["empresa_carga_muestras", "empresa_consulta"]:

@@ -1940,9 +1940,9 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         context = self._snapshot_to_template_context(reporte, snapshot)
 
         template_paths = [
-            os.path.join(settings.BASE_DIR, "apps", "media", "templates", "globalreport.html"),
-            os.path.join(settings.BASE_DIR, "templates", "globalreport.html"),
-            "globalreport.html",
+            os.path.join(settings.BASE_DIR, "apps", "media", "templates", "analysis_report.html"),
+            os.path.join(settings.BASE_DIR, "templates", "analysis_report.html"),
+            "analysis_report.html",
         ]
         for template_path in template_paths:
             try:
@@ -2307,7 +2307,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             except Exception:
                 firma_src = firma_url
 
-        logo_global = f"/media/templates/{settings.REPORT_LOGO_FILENAME}"
+        logo_lab = f"/media/templates/{settings.REPORT_LOGO_FILENAME}"
         logo_report = "/media/templates/icon-report.png"
 
         return {
@@ -2320,7 +2320,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 "responsable": getattr(reporte, "Responsable", None) or _user_name(reporte.usuario_emision) or "Responsable",
                 "estatus": reporte.estatus,
                 "with_limites": reporte.with_limites,
-                "logo_global": logo_global,
+                "logo_lab": logo_lab,
                 "logo_report": logo_report,
                 "firma_url": firma_src,
                 "firma_historica_no_verificada": firma_path.startswith("firmas_usuarios/historicas/") if firma_url else False,
@@ -2340,7 +2340,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             "fecha_emision": reporte.fecha_emision.strftime("%d/%m/%Y") if reporte.fecha_emision else "N/A",
             "muestra": muestra,
             "fecha_toma": _format_report_date(muestra.get("fecha_toma")),
-            "logo_global": logo_global,
+            "logo_lab": logo_lab,
             "trend_charts": trend_charts,
         }
 
@@ -2388,7 +2388,7 @@ class ReporteViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                         os.path.join(report_templates_dir, media_path.removeprefix("templates/")),
                     ])
 
-                # globalreport.html usa recursos relativos para su identidad visual.
+                # analysis_report.html usa recursos relativos para su identidad visual.
                 candidates.extend([
                     os.path.join(report_templates_dir, path),
                     os.path.join(media_root, path),
