@@ -78,11 +78,11 @@ inicial y fallará deliberadamente una vez que se creen muestras.
 
 ## Resultado
 
-- Laboratorio LCM interno con admin1 y admin2. Son administradores de aplicación con acceso completo.
+- Luisa Mangones y Roxana Rodelo tienen acceso administrativo completo en Laboratorio LCM.
 - Cuatro empresas externas ficticias, cada una con una máquina, un usuario de carga y otro de consulta.
   Se usan los roles estándar, por lo que el de carga también puede ver informes autorizados.
-- Las cuentas usan el dominio de ejemplo lcm.example.com. El archivo privado cuentas.tsv contiene
-  correo, contraseña generada, empresa y función. No hay correos reales ni vencimiento especial del piloto.
+- Las administradoras usan sus correos corporativos. Las ocho cuentas externas usan lcm.example.com.
+  El archivo privado cuentas.tsv contiene correo, contraseña generada, empresa y nombre o función.
 - Dos lubricantes, dos magnitudes y unidades, dos equipos y métodos, dos gestiones y dos lotes predefinidos.
   Viscosidad a 40 °C por grado ISO VG 46 y 68, agua por tipo de sistema hidráulico o circulación.
   Ambos campos de muestra son opcionales. Para probar los límites seleccionar los valores correspondientes.

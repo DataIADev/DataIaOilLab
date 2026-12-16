@@ -18,6 +18,11 @@ from apps.users.api.models.index import SecurityRole, User
 from apps.users.api.services import ensure_user_profile, seed_default_permissions
 from scripts.lcm_catalogs import COMPANIES, load_catalogs
 
+ADMINS = (
+    ("Luisa", "Mangones", "tribologolidermedellin@lubricaciondeclasemundial.com"),
+    ("Roxana", "Rodelo", "laboratorio@lubricaciondeclasemundial.com"),
+)
+
 
 class Api:
     """Sesión HTTP local, también para despliegues con cookies Secure."""
@@ -67,13 +72,13 @@ def backup(directory):
     subprocess.run(["pg_restore", "--list", str(target)], check=True, stdout=subprocess.DEVNULL)
 
 
-def account(company, role, name, email, credentials):
+def account(company, role, name, email, credentials, last_name=""):
     password = token_urlsafe(21)
-    user = User.objects.create_user(email=email, password=password, first_name=name,
+    user = User.objects.create_user(email=email, password=password, first_name=name, last_name=last_name,
                                     empresa=company, role=role.legacy_role, email_verified=True,
                                     is_active=True, access_status=User.AccessStatus.ACTIVE)
     ensure_user_profile(user, company, role=role, is_company_admin=company.is_internal)
-    credentials.write(f"{email}\t{password}\t{company.nombre}\t{name}\n")
+    credentials.write(f"{email}\t{password}\t{company.nombre}\t{user.get_full_name()}\n")
     credentials.flush()
     return email, password
 
@@ -86,8 +91,8 @@ def initialize(credentials):
     role = SecurityRole.objects.get(legacy_role=User.Role.GLOBAL)
     role.name = "Administrador de laboratorio"
     role.save(update_fields=["name"])
-    admins = [account(lab, role, f"Administrador {n}", f"admin{n}@lcm.example.com", credentials)
-              for n in (1, 2)]
+    admins = [account(lab, role, first, email, credentials, last_name=last)
+              for first, last, email in ADMINS]
     return admins[0]
 
 
@@ -128,8 +133,9 @@ def verify():
             not row.valores_limite.get(field.codigo) for row in criteria
         ):
             raise CommandError("Los límites no corresponden al campo evaluable.")
-    if User.objects.filter(role=User.Role.GLOBAL, empresa__is_internal=True).count() != 2:
-        raise CommandError("Se requieren dos administradores internos.")
+    admins = User.objects.filter(role=User.Role.GLOBAL, empresa__is_internal=True)
+    if sorted(admins.values_list("first_name", "last_name", "email")) != sorted(ADMINS):
+        raise CommandError("Las cuentas administrativas no corresponden a las de LCM.")
     for company in Empresa.objects.filter(is_internal=False):
         roles = company.user_set.values_list("company_profiles__role__code", flat=True)
         if sorted(roles) != ["empresa_carga_muestras", "empresa_consulta"]:
